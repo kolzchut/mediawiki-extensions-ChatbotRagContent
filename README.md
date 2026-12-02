@@ -84,6 +84,54 @@ per-attempt `Pingback to RAG endpoint failed` error, which is expected noise.
 The extension provides a MediaWiki REST API endpoint, in this form:
 `https://example.com/w/rest.php/cbragcontent/v0/page_id/3`
 
+## Listing RAG-relevant page IDs
+`maintenance/GetRelevantPageIds.php` prints the IDs of the pages that belong in
+the RAG index, by the same `ChatbotRagContent::isRelevantTitle()` test that
+decides whether an edit pings the RAG service. Use it to hand the RAG corpus to
+another consumer, or to re-ingest a backlog after an endpoint outage.
+
+Without `--from` it lists every relevant page. With `--from` it lists only the
+relevant pages that have a revision inside the window. Page IDs go to
+**stdout**, one per line; the window and the counts go to **stderr**, so the
+output pipes straight into a re-ingest run.
+
+Run from the MediaWiki root:
+```bash
+php extensions/WikiRights/ChatbotRagContent/maintenance/GetRelevantPageIds.php [options]
+```
+
+| Option              | Description |
+|---------------------|-------------|
+| `--from`            | Start of the window. Relative shorthand (`-30d`, `-2m`, `-1y`, `-6h`, `-90min`), anything `strtotime()` parses (`"-2 months"`, `2026-06-01`), or a 14-digit MediaWiki timestamp. Without it, every relevant page is listed. |
+| `--to`              | End of the window, same formats. Defaults to now. Needs `--from`. |
+| `--output`          | `list` (one ID per line, the default) or `json` (one array). |
+| `--titles`          | Add the prefixed page title: a tab-separated second column in `list` output, `{"id", "title"}` objects in `json`. `--with-titles` is an alias. |
+| `--stats-only`      | Report the candidate and relevant counts without listing any IDs. |
+
+In the shorthand, **`m` means months and `min` means minutes**: `--from=-2m` is
+two months, not two minutes.
+
+```bash
+# Every relevant page
+php extensions/WikiRights/ChatbotRagContent/maintenance/GetRelevantPageIds.php > all.list
+
+# Pages changed in the last 30 days, up to yesterday
+php extensions/WikiRights/ChatbotRagContent/maintenance/GetRelevantPageIds.php --from=-30d --to=-1d
+
+# TSV with titles, for review
+php extensions/WikiRights/ChatbotRagContent/maintenance/GetRelevantPageIds.php --from=-2m --titles > changed.tsv
+```
+
+The candidate query in SQL is deliberately broader than the policy: it drops
+redirects, non-wikitext pages, pages outside the RAG namespaces and allowlist,
+and pages with `__EXCLUDE_FROM_RAG__`, and every row it returns still goes
+through `isRelevantTitle()`. The page language and the ArticleType blocklist
+are decided only there.
+
+No bot filter is applied: `isRelevantTitle()` has no notion of who made an
+edit, and the pingback fires on any edit. Deleted pages are not listed, since
+they have no `page` row.
+
 ## Scenarios handled
 1. Pages updated
 2. New pages created directly in an allowed namespace
@@ -103,6 +151,12 @@ __EXCLUDE_FROM_RAG__
 ```
 
 ## Changelog
+
+### 0.0.8
+- `maintenance/GetRelevantPageIds.php` lists the RAG-relevant page IDs, all of
+  them or, with `--from`/`--to`, only those edited in a window. It replaces
+  KZChatbot's `listChangedRagPages.php`, so the policy and the script that
+  reports it live in one extension.
 
 ### 0.0.7
 - The list of elements stripped from RAG content is now configurable
