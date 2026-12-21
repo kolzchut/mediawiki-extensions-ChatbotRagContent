@@ -1,10 +1,11 @@
 {
 	"@metadata": {
 		"authors": [
-			"Your Name"
+			"Dror S. [FFS]"
 		]
 	},
-	"chatbotragcontent-desc": "This is an example extension",
-	"rest-deleted-title": "הכותרת שצוינה ($1) אינה קיימת",
-	"chatbotragcontent-tracking-category-exclude-from-rag": "Pages excluded from RAG"
+	"chatbotragcontent-desc": "Notifies the chatbot's RAG (retrieval-augmented generation) service when a page is edited, moved or deleted, and serves page content to it through a REST API endpoint",
+	"rest-deleted-title": "The specified title ($1) does not exist",
+	"chatbotragcontent-tracking-category-exclude-from-rag": "Pages excluded from RAG",
+	"chatbotragcontent-tracking-category-exclude-from-rag-desc": "The page contains the behavior switch <code><nowiki>__EXCLUDE_FROM_RAG__</nowiki></code>, so it is left out of the content served to the chatbot's RAG (retrieval-augmented generation) service."
 }

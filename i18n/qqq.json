@@ -1,10 +1,11 @@
 {
 	"@metadata": {
 		"authors": [
-			"Your Name"
+			"Dror S. [FFS]"
 		]
 	},
 	"chatbotragcontent-desc": "{{desc|name=ChatbotRagContent|url=https://github.com/kolzchut/mediawiki-extensions-ChatbotRagContent}}",
 	"rest-deleted-title": "The title passed to the API ($1) does not exist",
-	"chatbotragcontent-tracking-category-exclude-from-rag": "Name of the [[mw:Special:MyLanguage/Help:Tracking categories|tracking category]] that lists pages containing the <code><nowiki>__EXCLUDE_FROM_RAG__</nowiki></code> behavior switch. The extension leaves those pages out of the content it offers the chatbot's RAG (retrieval-augmented generation) system."
+	"chatbotragcontent-tracking-category-exclude-from-rag": "Name of the [[mw:Special:MyLanguage/Help:Tracking categories|tracking category]] that lists pages containing the <code><nowiki>__EXCLUDE_FROM_RAG__</nowiki></code> behavior switch. The extension leaves those pages out of the content it offers the chatbot's RAG (retrieval-augmented generation) system.\n\nSee also:\n* {{msg-mw|chatbotragcontent-tracking-category-exclude-from-rag-desc}}",
+	"chatbotragcontent-tracking-category-exclude-from-rag-desc": "Description of the tracking category for pages containing the <code><nowiki>__EXCLUDE_FROM_RAG__</nowiki></code> behavior switch. Shown on [[Special:TrackingCategories]].\n\nSee also:\n* {{msg-mw|chatbotragcontent-tracking-category-exclude-from-rag}}"
 }
