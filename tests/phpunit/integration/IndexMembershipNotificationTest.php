@@ -2,6 +2,7 @@
 
 namespace MediaWiki\Extension\ChatbotRagContent\Tests\Integration;
 
+use ApiMain;
 use AutoLoader;
 use ExtensionRegistry;
 use JsonContent;
@@ -10,8 +11,10 @@ use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Extension\ArticleType\ArticleType;
 use MediaWiki\Extension\ChatbotRagContent\RestApiGetContent;
 use MediaWiki\Extension\ChatbotRagContent\Tests\NotificationTestTrait;
+use MediaWiki\Request\FauxRequest;
 use MediaWiki\Rest\HttpException;
 use MediaWiki\Rest\RequestData;
+use MediaWiki\Session\SessionManager;
 use MediaWiki\Specials\SpecialPageLanguage;
 use MediaWiki\Tests\Rest\Handler\HandlerTestTrait;
 use MediaWiki\Title\Title;
@@ -512,5 +515,158 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		$this->saveHistory( 'RagMemberProtected', [ '#REDIRECT [[Third]]' ] );
 
 		$this->assertSame( 0, $this->countNotifications() );
+	}
+
+	/**
+	 * @param string $source
+	 * @param string $destination Its first revision has to be later than what is merged
+	 * @param string $timestamp Of the last revision to merge; empty for all of them
+	 */
+	private function mergeHistory( string $source, string $destination, string $timestamp = '' ): void {
+		$this->assertStatusGood(
+			$this->getServiceContainer()->getMergeHistoryFactory()
+				->newMergeHistory(
+					Title::newFromText( $source ),
+					Title::newFromText( $destination ),
+					$timestamp
+				)
+				->merge( $this->getTestSysop()->getAuthority(), 'test' )
+		);
+	}
+
+	/**
+	 * Core leaves a redirect, or no page at all if the content model has no
+	 * redirects. It runs data updates only for the second.
+	 *
+	 * @dataProvider provideMerges
+	 */
+	public function testMergeOfAWholeHistory( string $name, array $contents, int $expected ) {
+		$this->saveHistory( $name, $contents );
+		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
+		$this->ragQueue()->delete();
+		$this->tick();
+
+		$this->mergeHistory( $name, 'RagMergeDestination' );
+
+		$this->assertSame( $expected, $this->countNotifications() );
+	}
+
+	public static function provideMerges(): array {
+		return [
+			'article' => [ 'RagMerged', [ self::PLAIN ], 1 ],
+			'article with a history' => [ 'RagMerged', [ self::REDIRECT, self::LAW, self::PLAIN ], 1 ],
+			'allowlisted' => [ 'RagAllowlisted', [ self::PLAIN ], 1 ],
+			'excluded type' => [ 'RagMerged', [ self::PLAIN, self::LAW ], 0 ],
+			'switched-off page' => [ 'RagMerged', [ self::PLAIN, self::EXCLUDED ], 0 ],
+			'redirect' => [ 'RagMerged', [ self::PLAIN, self::REDIRECT ], 0 ],
+			'other namespace' => [ 'Project:RagMerged', [ self::PLAIN ], 0 ],
+			// Notified by the deletion hook, which cannot tell what the page was
+			'JSON, which core deletes' => [ 'RagMerged', [ new JsonContent( '{}' ) ], 1 ],
+		];
+	}
+
+	public function testMergeOfAPageInAnotherLanguageIsSilent() {
+		$this->overrideConfigValue( 'PageLanguageUseDB', true );
+		$this->saveHistory( 'RagMergedLanguage', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
+		$this->changeLanguage( Title::newFromText( 'RagMergedLanguage' ), 'fr' );
+		$this->ragQueue()->delete();
+		$this->tick();
+
+		$this->mergeHistory( 'RagMergedLanguage', 'RagMergeDestination' );
+
+		$this->assertSame( 0, $this->countNotifications() );
+	}
+
+	/**
+	 * @dataProvider provideKeptRevisions
+	 */
+	public function testMergeOfOlderRevisionsIsSilent( array $kept ) {
+		[ $first ] = $this->saveHistory( 'RagMergedPartly', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergedPartly', $kept );
+		$this->ragQueue()->delete();
+		$this->tick();
+
+		$this->mergeHistory( 'RagMergedPartly', 'RagMergeDestination', $first );
+
+		$this->assertSame( 0, $this->countNotifications() );
+	}
+
+	public static function provideKeptRevisions(): array {
+		return [
+			'article' => [ [ 'More. ' . self::PLAIN ] ],
+			'redirect' => [ [ self::REDIRECT ] ],
+			'article and redirect' => [ [ 'More. ' . self::PLAIN, self::REDIRECT ] ],
+		];
+	}
+
+	/**
+	 * The updates of an edit can still be on their way when a merge takes place.
+	 */
+	public function testMergeOfOlderRevisionsUnderANewRedirectIsSilent() {
+		[ $first ] = $this->saveHistory( 'RagMergedUnder', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergedUnder', [ 'More. ' . self::PLAIN, self::REDIRECT ] );
+		$this->getDb()->newUpdateQueryBuilder()
+			->update( 'page' )
+			->set( [ 'page_links_updated' => $this->getDb()->timestamp( $first ) ] )
+			->where( [ 'page_title' => 'RagMergedUnder' ] )
+			->caller( __METHOD__ )->execute();
+		$this->ragQueue()->delete();
+		$this->tick();
+
+		$this->mergeHistory( 'RagMergedUnder', 'RagMergeDestination', $first );
+
+		$this->assertSame( 0, $this->countNotifications() );
+	}
+
+	/**
+	 * @dataProvider provideMergeRequests
+	 */
+	public function testMergeRequest( bool $isApi ) {
+		$this->saveHistory( 'RagMergedRequest', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
+		$this->ragQueue()->delete();
+		$this->tick();
+		$source = Title::newFromText( 'RagMergedRequest' );
+		$destination = Title::newFromText( 'RagMergeDestination' );
+		$context = new RequestContext();
+		$user = $this->getTestSysop()->getUser();
+		$session = SessionManager::singleton()->getEmptySession();
+		$session->setUser( $user );
+		$context->setUser( $user );
+		$context->setTitle( $source );
+		$request = new FauxRequest( $isApi ? [
+			'action' => 'mergehistory',
+			'from' => $source->getPrefixedText(),
+			'to' => $destination->getPrefixedText(),
+		] : [
+			'action' => 'submit',
+			'targetID' => $source->getArticleID(),
+			'destID' => $destination->getArticleID(),
+		], true, $session );
+		$context->setRequest( $request );
+		$request->setVal( $isApi ? 'token' : 'wpEditToken', $session->getToken()->toString() );
+
+		if ( $isApi ) {
+			( new ApiMain( $context, true ) )->execute();
+		} else {
+			$page = $this->getServiceContainer()->getSpecialPageFactory()->getPage( 'MergeHistory' );
+			$page->setContext( $context );
+			$page->execute( null );
+		}
+
+		$this->assertSame( 1, $this->countNotifications() );
+		$job = $this->ragQueue()->pop();
+		$this->assertSame( 'RagMergedRequest', $job->getTitle()->getPrefixedText() );
+		$this->assertSame( 404, $this->getRestStatus( $source ) );
+	}
+
+	public static function provideMergeRequests(): array {
+		return [
+			'Special:MergeHistory' => [ false ],
+			'API' => [ true ],
+		];
 	}
 }

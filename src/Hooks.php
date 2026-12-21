@@ -14,6 +14,7 @@ use MediaWiki\Deferred\DeferrableUpdate;
 use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
 use MediaWiki\Deferred\MWCallableUpdate;
+use MediaWiki\Hook\ArticleMergeCompleteHook;
 use MediaWiki\Hook\GetDoubleUnderscoreIDsHook;
 use MediaWiki\Hook\ManualLogEntryBeforePublishHook;
 use MediaWiki\Hook\PageMoveCompleteHook;
@@ -28,6 +29,7 @@ use MediaWiki\Storage\Hook\RevisionDataUpdatesHook;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
 use Wikimedia\Rdbms\IConnectionProvider;
+use Wikimedia\Rdbms\IDBAccessObject;
 
 class Hooks implements
 	RevisionDataUpdatesHook,
@@ -35,6 +37,7 @@ class Hooks implements
 	PageMoveCompleteHook,
 	RevisionUndeletedHook,
 	ManualLogEntryBeforePublishHook,
+	ArticleMergeCompleteHook,
 	GetDoubleUnderscoreIDsHook,
 	ParserAfterParseHook
 {
@@ -121,12 +124,7 @@ class Hooks implements
 	 * @return bool
 	 */
 	private function isRelevantBefore( Title $title, RevisionRecord $revision, array $updates ): bool {
-		// Title::getPageLanguage() goes by the new content model, and is English for
-		// JSON or CSS. Wikitext is in the wiki's language unless the page row says not.
-		$language = $title->toPageRecord()->getLanguage();
-		if ( ( $language !== null && $language !== $this->contentLanguage->getCode() ) ||
-			!ChatbotRagContent::isAllowedByStoredProperties( $title, $this->pageProps, $this->config )
-		) {
+		if ( !$this->isAllowedAsArticle( $title ) ) {
 			return false;
 		}
 
@@ -145,19 +143,51 @@ class Hooks implements
 			$previous = $previousId ? $this->revisionLookup->getRevisionById( $previousId ) : null;
 		}
 
+		return $this->isFromArticle( $previous, $revision->getPageId() );
+	}
+
+	/**
+	 * Whether the page's language and stored properties would have it in the index,
+	 * if it is, or was until now, a wikitext article.
+	 *
+	 * @param Title $title
+	 * @return bool
+	 */
+	private function isAllowedAsArticle( Title $title ): bool {
+		// Title::getPageLanguage() goes by the new content model, and is English for
+		// JSON or CSS. Wikitext is in the wiki's language unless the page row says not.
+		$language = $title->toPageRecord()->getLanguage();
+
+		return ( $language === null || $language === $this->contentLanguage->getCode() ) &&
+			ChatbotRagContent::isAllowedByStoredProperties( $title, $this->pageProps, $this->config );
+	}
+
+	/**
+	 * Whether a revision is an article, or follows one with no updates run since.
+	 *
+	 * @param RevisionRecord|null $revision
+	 * @param int $pageId
+	 * @return bool
+	 */
+	private function isFromArticle( ?RevisionRecord $revision, int $pageId ): bool {
 		$linksUpdated = null;
-		while ( $previous !== null && !ChatbotRagContent::isArticleRevision( $previous ) ) {
-			$linksUpdated ??= (string)wfTimestampOrNull(
-				TS_MW,
-				$this->getPageField( $revision->getPageId(), 'page_links_updated' )
-			);
-			if ( $previous->getTimestamp() <= $linksUpdated ) {
+		while ( $revision !== null && !ChatbotRagContent::isArticleRevision( $revision ) ) {
+			$linksUpdated ??= $this->getLinksUpdated( $pageId );
+			if ( $revision->getTimestamp() <= $linksUpdated ) {
 				return false;
 			}
-			$previous = $this->revisionLookup->getPreviousRevision( $previous );
+			$revision = $this->revisionLookup->getPreviousRevision( $revision );
 		}
 
-		return $previous !== null;
+		return $revision !== null;
+	}
+
+	/**
+	 * @param int $pageId
+	 * @return string Timestamp of the last revision whose updates have run, or ''
+	 */
+	private function getLinksUpdated( int $pageId ): string {
+		return (string)wfTimestampOrNull( TS_MW, $this->getPageField( $pageId, 'page_links_updated' ) );
 	}
 
 	/**
@@ -204,6 +234,55 @@ class Hooks implements
 			$this->currentBeforeUndeletion[$revisionRecord->getId()] =
 				(int)$this->getPageField( $revisionRecord->getPageId(), 'page_latest' );
 		}
+	}
+
+	/**
+	 * Merging all of a page's history into another page, on Special:MergeHistory or in
+	 * the API, leaves a redirect in its place without running its data updates. If the
+	 * content model has no redirects, core deletes the page, which is notified as any
+	 * deletion. The other page only gains older revisions, so its content stays.
+	 *
+	 * @inheritDoc
+	 */
+	public function onArticleMergeComplete( $targetTitle, $destTitle ) {
+		if ( !$this->config->get( 'ChatbotRagContentPingURL' ) ||
+			!ChatbotRagContent::isInScope( $targetTitle, $this->config )
+		) {
+			return;
+		}
+
+		$pageId = $targetTitle->getArticleID();
+		$latestId = (int)$this->getPageField( $pageId, 'page_latest' );
+		$revision = $latestId ?
+			$this->revisionLookup->getRevisionById( $latestId, IDBAccessObject::READ_LATEST ) :
+			null;
+		// The hook also runs when only older revisions were merged. The page is then
+		// what it was: an article, or a redirect that is not alone in its history or
+		// whose own updates have run.
+		if ( $revision === null ||
+			ChatbotRagContent::isArticleRevision( $revision ) ||
+			$this->revisionLookup->getPreviousRevision( $revision, IDBAccessObject::READ_LATEST ) !== null ||
+			$revision->getTimestamp() <= $this->getLinksUpdated( $pageId )
+		) {
+			return;
+		}
+
+		// The parent of the new redirect is the page's last revision before the merge.
+		// It is in the other page's history now.
+		$parentId = $revision->getParentId();
+		$previous = $parentId ? $this->revisionLookup->getRevisionById( $parentId ) : null;
+		if ( !$this->isAllowedAsArticle( $targetTitle ) || !$this->isFromArticle( $previous, $pageId ) ) {
+			return;
+		}
+
+		// After the merge is committed, and not at all if it is rolled back.
+		DeferredUpdates::addCallableUpdate(
+			function () use ( $targetTitle ) {
+				$this->jobQueueGroup->push( new RagUpdateJob( $targetTitle ) );
+			},
+			DeferredUpdates::POSTSEND,
+			$this->connectionProvider->getPrimaryDatabase()
+		);
 	}
 
 	/**
