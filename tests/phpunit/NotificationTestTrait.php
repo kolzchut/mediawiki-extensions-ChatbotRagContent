@@ -84,13 +84,27 @@ trait NotificationTestTrait {
 
 		$this->runJobs( [ 'minJobs' => 0 ], [ 'type' => 'deleteLinks' ] );
 		$this->ragQueue()->delete();
-		$this->assertStatusGood(
-			$this->getServiceContainer()->getUndeletePageFactory()
-				->newUndeletePage( $wikiPage, new UltimateAuthority( $this->getTestSysop()->getUser() ) )
-				->undeleteUnsafe( 'test' )
-		);
+		$this->undelete( $title );
 		$counts[] = $this->countNotifications();
 
 		return $counts;
+	}
+
+	/**
+	 * @param Title $title
+	 * @param string[] $timestamps Of the revisions to restore; empty for all of them
+	 */
+	private function undelete( Title $title, array $timestamps = [] ): void {
+		$services = $this->getServiceContainer();
+		$this->assertStatusGood(
+			$services->getUndeletePageFactory()
+				->newUndeletePage(
+					$services->getWikiPageFactory()->newFromTitle( $title ),
+					new UltimateAuthority( $this->getTestSysop()->getUser() )
+				)
+				->setUndeleteOnlyTimestamps( $timestamps )
+				->undeleteUnsafe( 'test' )
+		);
+		DeferredUpdates::doUpdates();
 	}
 }

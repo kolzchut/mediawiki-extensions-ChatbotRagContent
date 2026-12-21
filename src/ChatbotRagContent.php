@@ -33,9 +33,27 @@ class ChatbotRagContent {
 		Language $contentLanguage,
 		bool $ignoreNamespaceCheck = false
 	): bool {
+		return self::isRelevantInAnyLanguage( $title, $pageProps, $config, $ignoreNamespaceCheck ) &&
+			self::isInWikiLanguage( $title, $contentLanguage );
+	}
+
+	/**
+	 * Every condition of isRelevantTitle() except the page's language.
+	 *
+	 * @param Title $title
+	 * @param PageProps $pageProps
+	 * @param Config $config
+	 * @param bool $ignoreNamespaceCheck
+	 * @return bool
+	 */
+	public static function isRelevantInAnyLanguage(
+		Title $title,
+		PageProps $pageProps,
+		Config $config,
+		bool $ignoreNamespaceCheck = false
+	): bool {
 		return $title->exists() &&
 			!$title->isRedirect() &&
-			self::isInWikiLanguage( $title, $contentLanguage ) &&
 			$title->isWikitextPage() &&
 			self::isInScope( $title, $config, $ignoreNamespaceCheck ) &&
 			self::isAllowedByStoredProperties( $title, $pageProps, $config );

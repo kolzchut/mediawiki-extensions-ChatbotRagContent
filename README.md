@@ -140,7 +140,8 @@ they have no `page` row.
    through a template: `__EXCLUDE_FROM_RAG__` added or removed, or the article
    type changed to or from a blocklisted one
 5. Pages turned into a redirect, or changed from wikitext to another content
-   model, and the reverse
+   model, and the reverse, also when deleted revisions are restored over a page
+6. Pages whose language is changed to or from the wiki's own
 
 An edit to a page that is outside the index before and after it is not notified.
 For a page that has left the index, the REST route answers 404.
@@ -159,6 +160,14 @@ __EXCLUDE_FROM_RAG__
 ```
 
 ## Changelog
+
+### 0.0.11
+- Changing a page's language to or from the wiki's own now notifies the RAG
+  service.
+- So does restoring a deleted redirect or non-wikitext revision over an article.
+- When a page becomes a redirect and is then quickly taken out of the index in
+  another way, it is notified even if MediaWiki handles the second edit first.
+  If both edits are saved within the same second, it may still be missed.
 
 ### 0.0.10
 - An edit that changes the article type from a blocklisted one, turns a page into

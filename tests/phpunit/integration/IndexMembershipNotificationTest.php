@@ -6,6 +6,7 @@ use AutoLoader;
 use ExtensionRegistry;
 use JsonContent;
 use MediaWiki\Context\RequestContext;
+use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Extension\ArticleType\ArticleType;
 use MediaWiki\Extension\ChatbotRagContent\RestApiGetContent;
 use MediaWiki\Extension\ChatbotRagContent\Tests\NotificationTestTrait;
@@ -17,6 +18,7 @@ use MediaWiki\Title\Title;
 use MediaWikiIntegrationTestCase;
 use RefreshLinksJob;
 use Wikimedia\TestingAccessWrapper;
+use Wikimedia\Timestamp\ConvertibleTimestamp;
 use WikitextContent;
 
 /**
@@ -41,6 +43,9 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 
 	/** @var array|null ExtensionRegistry's list, when the stand-in changed it */
 	private ?array $loadedExtensions = null;
+
+	/** @var int|null The fake time, once a test has set one */
+	private ?int $now = null;
 
 	protected function setUp(): void {
 		parent::setUp();
@@ -161,17 +166,70 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		$this->assertSame( 0, $this->countNotifications() );
 	}
 
+	private function changeLanguage( Title $title, string $language ): void {
+		// Special:PageLanguage and the API module both go through this method.
+		$this->assertStatusGood( SpecialPageLanguage::changePageLanguage(
+			RequestContext::getMain(), $title, $language, '', [], $this->getDb()
+		) );
+		DeferredUpdates::doUpdates();
+		// Another request would start without these.
+		$this->getServiceContainer()->getLinkCache()->clear();
+		Title::clearCaches();
+	}
+
 	/**
-	 * A page in another language is not in the index, so it cannot leave it.
+	 * A language change saves no revision, so no edit hook sees it.
+	 */
+	public function testLanguageChange() {
+		$this->overrideConfigValue( 'PageLanguageUseDB', true );
+		$name = 'RagMemberLanguage';
+		$steps = [
+			// The new language, and the notifications it should queue
+			[ 'fr', 1 ],
+			[ 'de', 0 ],
+			[ 'default', 1 ],
+			[ 'fr', 1 ],
+			[ $this->getServiceContainer()->getContentLanguage()->getCode(), 1 ],
+		];
+		$this->givenPage( $name, self::PLAIN );
+		foreach ( $steps as $i => [ $language, $expected ] ) {
+			$this->changeLanguage( Title::newFromText( $name ), $language );
+			$this->assertSame( $expected, $this->countNotifications(), "Step $i, to $language" );
+			$this->ragQueue()->delete();
+		}
+	}
+
+	/**
+	 * @dataProvider provideOutsideContent
+	 */
+	public function testLanguageChangeOutsideTheIndexIsSilent( string $name, $content ) {
+		$this->overrideConfigValue( 'PageLanguageUseDB', true );
+		$this->givenPage( $name, $content );
+
+		$this->changeLanguage( Title::newFromText( $name ), 'fr' );
+
+		$this->assertSame( 0, $this->countNotifications() );
+	}
+
+	public static function provideOutsideContent(): array {
+		return [
+			'excluded type' => [ 'RagMemberLanguage', self::LAW ],
+			'switched-off page' => [ 'RagMemberLanguage', self::EXCLUDED ],
+			'redirect' => [ 'RagMemberLanguage', self::REDIRECT ],
+			'JSON' => [ 'RagMemberLanguage', new JsonContent( '{}' ) ],
+			'other namespace' => [ 'Template:RagMemberLanguage', self::PLAIN ],
+		];
+	}
+
+	/**
+	 * A page in another language is not in the index, so an edit cannot take it out.
 	 */
 	public function testPageInAnotherLanguageStaysSilent() {
 		$this->overrideConfigValue( 'PageLanguageUseDB', true );
 		$title = $this->givenPage( 'RagMemberForeign', self::PLAIN );
-		$this->assertStatusGood( SpecialPageLanguage::changePageLanguage(
-			RequestContext::getMain(), $title, 'fr', '', [], $this->getDb()
-		) );
-		$this->getServiceContainer()->getLinkCache()->clear();
-		Title::clearCaches();
+		$this->changeLanguage( $title, 'fr' );
+		$this->ragQueue()->delete();
+		$this->assertSame( 404, $this->getRestStatus( Title::newFromText( 'RagMemberForeign' ) ) );
 
 		$this->editPage( 'RagMemberForeign', 'More.' );
 		$this->assertSame( 0, $this->countNotifications(), 'Edited' );
@@ -294,9 +352,13 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		$this->save( 'RagMemberRest', 'An article.' );
 		$title = $this->givenPage( 'RagMemberRest', $content );
 		$this->setGroupPermissions( '*', 'read', false );
+
+		$this->assertSame( $expected, $this->getRestStatus( $title ) );
+	}
+
+	private function getRestStatus( Title $title ): int {
 		$services = $this->getServiceContainer();
 		$id = $title->getArticleID();
-
 		try {
 			$this->executeHandler(
 				new RestApiGetContent(
@@ -315,9 +377,140 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 				[],
 				$services->getUserFactory()->newAnonymous()
 			);
-			$this->fail( 'The route should have refused' );
 		} catch ( HttpException $e ) {
-			$this->assertSame( $expected, $e->getCode() );
+			return $e->getCode();
 		}
+
+		return 200;
+	}
+
+	/**
+	 * Save revisions a minute apart, so that their order shows in their timestamps.
+	 *
+	 * @param string $name
+	 * @param array $contents
+	 * @return string[] Their timestamps
+	 */
+	private function saveHistory( string $name, array $contents ): array {
+		$timestamps = [];
+		foreach ( $contents as $content ) {
+			$timestamps[] = $this->tick();
+			// Text alone would be read as the page's current content model.
+			$this->save( $name, is_string( $content ) ? new WikitextContent( $content ) : $content );
+		}
+
+		return $timestamps;
+	}
+
+	private function tick(): string {
+		$this->now = ( $this->now ?? time() ) + 60;
+		ConvertibleTimestamp::setFakeTime( $this->now );
+
+		return wfTimestamp( TS_MW, $this->now );
+	}
+
+	public static function provideRestoredHistories(): array {
+		$json = new JsonContent( '{}' );
+
+		return [
+			// The revision kept, those restored over it, and the notifications
+			'redirect over an article' => [ [ self::PLAIN, self::REDIRECT ], 1 ],
+			'JSON over an article' => [ [ self::PLAIN, $json ], 1 ],
+			'two redirects over an article' => [ [ self::PLAIN, self::REDIRECT, '#REDIRECT [[Third]]' ], 1 ],
+			'article over a redirect' => [ [ self::REDIRECT, self::PLAIN ], 1 ],
+			'redirect over a redirect' => [ [ self::REDIRECT, '#REDIRECT [[Third]]' ], 0 ],
+			'article and redirect over a redirect' => [ [ self::REDIRECT, self::PLAIN, '#REDIRECT [[Third]]' ], 0 ],
+			'redirect over an excluded type' => [ [ self::LAW, self::REDIRECT ], 0 ],
+		];
+	}
+
+	/**
+	 * Restoring newer revisions onto an existing page changes it like an edit, from
+	 * the revision that was current, which need not be the parent of the new one.
+	 *
+	 * @dataProvider provideRestoredHistories
+	 */
+	public function testRestoreOverAnExistingPage( array $contents, int $expected ) {
+		$name = 'RagMemberRestore';
+		$timestamps = $this->saveHistory( $name, $contents );
+		$title = Title::newFromText( $name );
+		$this->tick();
+		$this->deletePage( $this->getServiceContainer()->getWikiPageFactory()->newFromTitle( $title ) );
+		DeferredUpdates::doUpdates();
+		$this->tick();
+		$this->undelete( $title, [ $timestamps[0] ] );
+		$this->ragQueue()->delete();
+
+		$this->tick();
+		$this->undelete( Title::newFromText( $name ) );
+
+		$this->assertSame( $expected, $this->countNotifications() );
+	}
+
+	public static function provideOvertakenEdits(): array {
+		$json = new JsonContent( '{}' );
+
+		return [
+			// What the page was, the edits still waiting, the edit that overtakes them
+			'redirect, then excluded type' => [ self::PLAIN, [ self::REDIRECT ], self::LAW, 1 ],
+			'redirect, then switched off' => [ self::PLAIN, [ self::REDIRECT ], self::EXCLUDED, 1 ],
+			'JSON, then excluded type' => [ self::PLAIN, [ $json ], self::LAW, 1 ],
+			'JSON, then switched off' => [ self::PLAIN, [ $json ], self::EXCLUDED, 1 ],
+			'two edits overtaken' => [ self::PLAIN, [ self::REDIRECT, $json ], self::LAW, 1 ],
+			'redirect all along' => [ self::REDIRECT, [ '#REDIRECT [[Third]]' ], self::LAW, 0 ],
+			'excluded type all along' => [ self::LAW, [ self::REDIRECT ], self::LAW, 0 ],
+		];
+	}
+
+	/**
+	 * Two quick edits can have their updates run in the wrong order. The one that
+	 * runs first stores its properties, so it has to notify for both.
+	 *
+	 * @dataProvider provideOvertakenEdits
+	 */
+	public function testEditWhoseUpdatesOvertakeEarlierOnes(
+		string $before, array $overtaken, string $after, int $expected
+	) {
+		$holdUpdates = false;
+		// Runs after this extension's own handler, so it holds back its job as well.
+		$this->setTemporaryHook(
+			'RevisionDataUpdates',
+			static function ( $title, $renderedRevision, &$updates ) use ( &$holdUpdates ) {
+				if ( $holdUpdates ) {
+					$updates = [];
+				}
+			},
+			false
+		);
+		$this->saveHistory( 'RagMemberRace', [ $before ] );
+		$holdUpdates = true;
+		$this->saveHistory( 'RagMemberRace', $overtaken );
+		$holdUpdates = false;
+		$this->ragQueue()->delete();
+
+		$this->saveHistory( 'RagMemberRace', [ $after ] );
+
+		$this->assertSame( $expected, $this->countNotifications() );
+	}
+
+	/**
+	 * Protecting a page adds a revision without running any updates for it.
+	 */
+	public function testEditToAProtectedRedirectIsSilent() {
+		$this->saveHistory( 'RagMemberProtected', [ self::PLAIN, self::REDIRECT ] );
+		$this->ragQueue()->delete();
+		$this->tick();
+		$cascade = false;
+		$this->assertStatusGood(
+			$this->getServiceContainer()->getWikiPageFactory()
+				->newFromTitle( Title::newFromText( 'RagMemberProtected' ) )
+				->doUpdateRestrictions(
+					[ 'edit' => 'sysop' ], [], $cascade, 'test', $this->getTestSysop()->getUser()
+				)
+		);
+
+		$this->saveHistory( 'RagMemberProtected', [ '#REDIRECT [[Third]]' ] );
+
+		$this->assertSame( 0, $this->countNotifications() );
 	}
 }

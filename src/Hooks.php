@@ -11,9 +11,11 @@ use JobQueueGroup;
 use Language;
 use MediaWiki\Config\Config;
 use MediaWiki\Deferred\DeferrableUpdate;
+use MediaWiki\Deferred\DeferredUpdates;
 use MediaWiki\Deferred\LinksUpdate\LinksUpdate;
 use MediaWiki\Deferred\MWCallableUpdate;
 use MediaWiki\Hook\GetDoubleUnderscoreIDsHook;
+use MediaWiki\Hook\ManualLogEntryBeforePublishHook;
 use MediaWiki\Hook\PageMoveCompleteHook;
 use MediaWiki\Hook\ParserAfterParseHook;
 use MediaWiki\Page\Hook\PageDeletionDataUpdatesHook;
@@ -25,17 +27,22 @@ use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Storage\Hook\RevisionDataUpdatesHook;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
+use Wikimedia\Rdbms\IConnectionProvider;
 
 class Hooks implements
 	RevisionDataUpdatesHook,
 	PageDeletionDataUpdatesHook,
 	PageMoveCompleteHook,
 	RevisionUndeletedHook,
+	ManualLogEntryBeforePublishHook,
 	GetDoubleUnderscoreIDsHook,
 	ParserAfterParseHook
 {
-	/** @var true[] Revisions this process has undeleted, by revision ID */
-	private array $undeletedRevisions = [];
+	/**
+	 * @var int[] For each revision this process has undeleted, by revision ID: the
+	 *   page's current revision before that, or 0 if the page did not exist
+	 */
+	private array $currentBeforeUndeletion = [];
 
 	public function __construct(
 		private readonly Config $config,
@@ -43,7 +50,8 @@ class Hooks implements
 		private readonly TitleFactory $titleFactory,
 		private readonly PageProps $pageProps,
 		private readonly Language $contentLanguage,
-		private readonly RevisionLookup $revisionLookup
+		private readonly RevisionLookup $revisionLookup,
+		private readonly IConnectionProvider $connectionProvider
 	) {
 	}
 
@@ -98,8 +106,14 @@ class Hooks implements
 	/**
 	 * Whether the page belonged in the index before this revision. The stored
 	 * properties are still the old ones, but the page row is not, so whether it was
-	 * a wikitext article comes from the parent revision. That is loaded last: most
+	 * a wikitext article comes from the revision before. That is loaded last: most
 	 * edits to a page outside the index are settled by its properties.
+	 *
+	 * If the revision before was not an article, its own updates may still be on
+	 * their way, when two edits follow each other closely. By the time they run,
+	 * this edit's properties are stored and hide what the page was. So go back until
+	 * an article, or a revision whose updates have run. page_links_updated tells
+	 * them apart to the second.
 	 *
 	 * @param Title $title
 	 * @param RevisionRecord $revision
@@ -116,29 +130,47 @@ class Hooks implements
 			return false;
 		}
 
-		$previous = $revision;
-		if ( $this->isNewRevision( $revision, $updates ) ) {
-			$parentId = $revision->getParentId();
-			$previous = $parentId ? $this->revisionLookup->getRevisionById( $parentId ) : null;
+		$revId = $revision->getId();
+		$beforeUndeletion = $this->currentBeforeUndeletion[$revId] ?? null;
+		unset( $this->currentBeforeUndeletion[$revId] );
+		if ( $beforeUndeletion === 0 ) {
+			// The deletion was notified, and dropped the stored properties. Judge the
+			// restored page by what it holds, whatever its history.
+			return ChatbotRagContent::isArticleRevision( $revision );
 		}
 
-		return $previous !== null && ChatbotRagContent::isArticleRevision( $previous );
+		$previous = $revision;
+		if ( $beforeUndeletion !== null || $this->isNewRevision( $updates ) ) {
+			$previousId = $beforeUndeletion ?? $revision->getParentId();
+			$previous = $previousId ? $this->revisionLookup->getRevisionById( $previousId ) : null;
+		}
+
+		$linksUpdated = null;
+		while ( $previous !== null && !ChatbotRagContent::isArticleRevision( $previous ) ) {
+			$linksUpdated ??= (string)wfTimestampOrNull(
+				TS_MW,
+				$this->getPageField( $revision->getPageId(), 'page_links_updated' )
+			);
+			if ( $previous->getTimestamp() <= $linksUpdated ) {
+				return false;
+			}
+			$previous = $this->revisionLookup->getPreviousRevision( $previous );
+		}
+
+		return $previous !== null;
 	}
 
 	/**
 	 * Whether the updates are for a revision that has just been saved. They also run
-	 * for a null edit, a purge, a changed template and a move, where the text stays
-	 * as it was; core makes LinksUpdate recursive only when it did change. An undeleted
-	 * revision is not new either, and a restored page may have no parent revision.
+	 * for a null edit, a purge and a changed template, where the page's own text
+	 * stays as it was; core does not make LinksUpdate recursive for those, except for
+	 * an API purge that asks for it. It does for a move, which saves a revision with
+	 * its parent's text, so there either answer leads to the same result.
 	 *
-	 * @param RevisionRecord $revision
 	 * @param DeferrableUpdate[] $updates
 	 * @return bool
 	 */
-	private function isNewRevision( RevisionRecord $revision, array $updates ): bool {
-		if ( isset( $this->undeletedRevisions[$revision->getId()] ) ) {
-			return false;
-		}
+	private function isNewRevision( array $updates ): bool {
 		foreach ( $updates as $update ) {
 			if ( $update instanceof LinksUpdate ) {
 				return $update->isRecursive();
@@ -148,9 +180,63 @@ class Hooks implements
 		return true;
 	}
 
+	/**
+	 * @param int $pageId
+	 * @param string $field
+	 * @return string|null|false False if there is no such page
+	 */
+	private function getPageField( int $pageId, string $field ) {
+		return $this->connectionProvider->getPrimaryDatabase()->newSelectQueryBuilder()
+			->select( $field )
+			->from( 'page' )
+			->where( [ 'page_id' => $pageId ] )
+			->caller( __METHOD__ )
+			->fetchField();
+	}
+
 	/** @inheritDoc */
 	public function onRevisionUndeleted( $revisionRecord, $oldPageID ) {
-		$this->undeletedRevisions[$revisionRecord->getId()] = true;
+		$title = $this->titleFactory->newFromLinkTarget( $revisionRecord->getPageAsLinkTarget() );
+		if ( $this->config->get( 'ChatbotRagContentPingURL' ) &&
+			ChatbotRagContent::isInScope( $title, $this->config )
+		) {
+			// Core points the page at its new current revision only after this hook.
+			$this->currentBeforeUndeletion[$revisionRecord->getId()] =
+				(int)$this->getPageField( $revisionRecord->getPageId(), 'page_latest' );
+		}
+	}
+
+	/**
+	 * Changing a page's language saves no revision and runs no data updates, on
+	 * Special:PageLanguage or in the API. Its log entry is the only sign of it.
+	 *
+	 * @inheritDoc
+	 */
+	public function onManualLogEntryBeforePublish( $logEntry ): void {
+		if ( $logEntry->getFullType() !== 'pagelang/pagelang' ||
+			!$this->config->get( 'ChatbotRagContentPingURL' )
+		) {
+			return;
+		}
+
+		// The wiki's own language is logged as "he[def]" when it is the default.
+		$parameters = $logEntry->getParameters();
+		$languages = str_replace(
+			'[def]',
+			'',
+			[ $parameters['4::oldlanguage'], $parameters['5::newlanguage'] ]
+		);
+		$title = $this->titleFactory->newFromLinkTarget( $logEntry->getTarget() );
+		if ( !in_array( $this->contentLanguage->getCode(), $languages, true ) ||
+			!ChatbotRagContent::isRelevantInAnyLanguage( $title, $this->pageProps, $this->config )
+		) {
+			return;
+		}
+
+		// On its own, so that a failure to queue it cannot stop the log entry.
+		DeferredUpdates::addCallableUpdate( function () use ( $title ) {
+			$this->jobQueueGroup->push( new RagUpdateJob( $title ) );
+		} );
 	}
 
 	/** @inheritDoc */
