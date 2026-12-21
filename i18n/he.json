@@ -1,10 +1,11 @@
 {
 	"@metadata": {
 		"authors": [
-			"Your Name"
+			"Dror S. [FFS]"
 		]
 	},
-	"chatbotragcontent-desc": "This is an example extension",
+	"chatbotragcontent-desc": "הודעה לשירות ה־RAG של הצ'אטבוט כשדף נערך, מועבר או נמחק, והגשת תוכן הדפים אליו דרך REST API",
 	"rest-deleted-title": "הכותרת שצוינה ($1) נמחקה",
-	"chatbotragcontent-tracking-category-exclude-from-rag": "דפים שהוחרגו מה-RAG"
+	"chatbotragcontent-tracking-category-exclude-from-rag": "דפים שהוחרגו מה-RAG",
+	"chatbotragcontent-tracking-category-exclude-from-rag-desc": "הדף כולל את מילת הקסם <code dir=\"ltr\"><nowiki>__EXCLUDE_FROM_RAG__</nowiki></code>, ולכן הוא אינו נכלל בתוכן שמוגש לשירות ה־RAG של הצ'אטבוט."
 }
