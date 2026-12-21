@@ -2,9 +2,14 @@
 
 namespace MediaWiki\Extension\ChatbotRagContent;
 
+use ExtensionRegistry;
 use Language;
 use MediaWiki\Config\Config;
+use MediaWiki\Extension\ArticleType\ArticleType;
 use MediaWiki\Page\PageProps;
+use MediaWiki\Parser\ParserOutput;
+use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\Revision\SlotRecord;
 use MediaWiki\Title\Title;
 
 class ChatbotRagContent {
@@ -28,58 +33,79 @@ class ChatbotRagContent {
 		Language $contentLanguage,
 		bool $ignoreNamespaceCheck = false
 	): bool {
-		return self::isEligibleTitle( $title, $config, $contentLanguage, $ignoreNamespaceCheck ) &&
-			!self::isStoredAsExcluded( $title, $pageProps );
+		return $title->exists() &&
+			!$title->isRedirect() &&
+			self::isInWikiLanguage( $title, $contentLanguage ) &&
+			$title->isWikitextPage() &&
+			self::isInScope( $title, $config, $ignoreNamespaceCheck ) &&
+			self::isAllowedByStoredProperties( $title, $pageProps, $config );
 	}
 
 	/**
-	 * Whether the page_props table says the page carries __EXCLUDE_FROM_RAG__.
-	 * While an edit's data updates are being collected this is still the state
-	 * from before the edit.
-	 *
-	 * @param Title $title
-	 * @param PageProps $pageProps
-	 * @return bool
-	 */
-	public static function isStoredAsExcluded( Title $title, PageProps $pageProps ): bool {
-		return $pageProps->getProperties( $title, self::EXCLUDE_PROPERTY ) !== [];
-	}
-
-	/**
-	 * Every condition for the RAG index except the __EXCLUDE_FROM_RAG__ switch.
+	 * Whether the title is one the RAG index covers at all: in an allowed
+	 * namespace, or on the allowlist. An edit cannot change this.
 	 *
 	 * @param Title $title
 	 * @param Config $config
-	 * @param Language $contentLanguage
 	 * @param bool $ignoreNamespaceCheck
 	 * @return bool
 	 */
-	public static function isEligibleTitle(
-		Title $title,
-		Config $config,
-		Language $contentLanguage,
-		bool $ignoreNamespaceCheck = false
-	): bool {
-		if ( !$title->exists() ||
-			$title->isRedirect() ||
-			!self::isInWikiLanguage( $title, $contentLanguage ) ||
-			!$title->isWikitextPage()
-		) {
-			return false;
-		}
+	public static function isInScope( Title $title, Config $config, bool $ignoreNamespaceCheck = false ): bool {
+		return $ignoreNamespaceCheck ||
+			self::isAllowlisted( $title, $config ) ||
+			self::isAllowedNamespace( $title->getNamespace(), $config );
+	}
 
-		$allowlist = $config->get( 'ChatbotRagContentTitleAllowlist' );
-		if ( in_array( $title->getFullText(), $allowlist, true ) ) {
-			return true;
-		}
+	/**
+	 * Whether a revision holds wikitext that is not a redirect.
+	 *
+	 * @param RevisionRecord $revision
+	 * @return bool
+	 */
+	public static function isArticleRevision( RevisionRecord $revision ): bool {
+		$content = $revision->getContent( SlotRecord::MAIN, RevisionRecord::RAW );
 
-		if ( !$ignoreNamespaceCheck &&
-			!self::isAllowedNamespace( $title->getNamespace(), $config )
-		) {
-			return false;
-		}
+		return $content !== null &&
+			$content->getModel() === CONTENT_MODEL_WIKITEXT &&
+			!$content->isRedirect();
+	}
 
-		return self::isTitleAllowedArticleType( $title, $config );
+	/**
+	 * Whether the properties a parse has just set (the __EXCLUDE_FROM_RAG__
+	 * switch and the article type) allow the page into the index.
+	 *
+	 * @param Title $title
+	 * @param ParserOutput $output
+	 * @param Config $config
+	 * @return bool
+	 */
+	public static function isAllowedByOutput( Title $title, ParserOutput $output, Config $config ): bool {
+		return $output->getPageProperty( self::EXCLUDE_PROPERTY ) === null && (
+			self::isAllowlisted( $title, $config ) ||
+			!self::hasArticleTypes() ||
+			self::isAllowedArticleType( $output->getPageProperty( ArticleType::DATA_VAR ), $config )
+		);
+	}
+
+	/**
+	 * The same, by the page_props table. While an edit's data updates are being
+	 * collected this is still the state from before the edit.
+	 *
+	 * @param Title $title
+	 * @param PageProps $pageProps
+	 * @param Config $config
+	 * @return bool
+	 */
+	public static function isAllowedByStoredProperties( Title $title, PageProps $pageProps, Config $config ): bool {
+		return $pageProps->getProperties( $title, self::EXCLUDE_PROPERTY ) === [] && (
+			self::isAllowlisted( $title, $config ) ||
+			!self::hasArticleTypes() ||
+			self::isAllowedArticleType( ArticleType::getArticleType( $title ), $config )
+		);
+	}
+
+	private static function isAllowlisted( Title $title, Config $config ): bool {
+		return in_array( $title->getFullText(), $config->get( 'ChatbotRagContentTitleAllowlist' ), true );
 	}
 
 	public static function isInWikiLanguage( Title $title, Language $contentLanguage ): bool {
@@ -91,13 +117,17 @@ class ChatbotRagContent {
 		return in_array( $namespaceId, $allowedNamespaces, true );
 	}
 
-	public static function isTitleAllowedArticleType( Title $title, Config $config ): bool {
-		if ( !\ExtensionRegistry::getInstance()->isLoaded( 'ArticleType' ) ) {
-			return true;
-		}
+	/** ArticleType is an optional dependency. */
+	private static function hasArticleTypes(): bool {
+		return ExtensionRegistry::getInstance()->isLoaded( 'ArticleType' );
+	}
 
-		$articleType = \MediaWiki\Extension\ArticleType\ArticleType::getArticleType( $title );
-		$blocklist = $config->get( 'ChatbotRagContentArticleTypeBlocklist' );
-		return !in_array( $articleType, (array)$blocklist, true );
+	/**
+	 * @param mixed $articleType Null when the page sets none
+	 * @param Config $config
+	 * @return bool
+	 */
+	private static function isAllowedArticleType( $articleType, Config $config ): bool {
+		return !in_array( $articleType, (array)$config->get( 'ChatbotRagContentArticleTypeBlocklist' ), true );
 	}
 }

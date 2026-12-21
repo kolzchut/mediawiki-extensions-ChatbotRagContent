@@ -10,7 +10,7 @@
 	"requires": {
 		"MediaWiki": ">= 1.43.0"
 	},
-	"version": "0.0.9",
+	"version": "0.0.10",
 	"AutoloadNamespaces": {
 		"MediaWiki\\Extension\\ChatbotRagContent\\": "src/"
 	},
@@ -73,7 +73,8 @@
 				"JobQueueGroup",
 				"TitleFactory",
 				"PageProps",
-				"ContentLanguage"
+				"ContentLanguage",
+				"RevisionLookup"
 			]
 		}
 	},
@@ -81,6 +82,7 @@
 		"RevisionDataUpdates": "ChatbotRagContentHooks",
 		"PageDeletionDataUpdates": "ChatbotRagContentHooks",
 		"PageMoveComplete": "ChatbotRagContentHooks",
+		"RevisionUndeleted": "ChatbotRagContentHooks",
 		"GetDoubleUnderscoreIDs": "ChatbotRagContentHooks",
 		"ParserAfterParse": "ChatbotRagContentHooks"
 	},

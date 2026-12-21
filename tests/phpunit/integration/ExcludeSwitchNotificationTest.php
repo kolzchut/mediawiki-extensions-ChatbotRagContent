@@ -2,12 +2,9 @@
 
 namespace MediaWiki\Extension\ChatbotRagContent\Tests\Integration;
 
-use JobQueue;
-use MediaWiki\Deferred\DeferredUpdates;
-use MediaWiki\Permissions\UltimateAuthority;
+use MediaWiki\Extension\ChatbotRagContent\Tests\NotificationTestTrait;
 use MediaWiki\Title\Title;
 use MediaWikiIntegrationTestCase;
-use WikiRevision;
 
 /**
  * Which page events notify the RAG service, for a page that carries
@@ -20,6 +17,7 @@ use WikiRevision;
  * @group Database
  */
 class ExcludeSwitchNotificationTest extends MediaWikiIntegrationTestCase {
+	use NotificationTestTrait;
 
 	private const PLAIN = 'Some text.';
 	private const EXCLUDED = "Some text.\n__EXCLUDE_FROM_RAG__";
@@ -33,37 +31,6 @@ class ExcludeSwitchNotificationTest extends MediaWikiIntegrationTestCase {
 			'ChatbotRagContentArticleTypeBlocklist' => [],
 			'ChatbotRagContentTitleAllowlist' => [],
 		] );
-	}
-
-	private function ragQueue(): JobQueue {
-		return $this->getServiceContainer()->getJobQueueGroup()->get( 'ragUpdate' );
-	}
-
-	/**
-	 * Save a page, run its updates, and forget the notifications that caused.
-	 *
-	 * @param string $name
-	 * @param string $wikitext
-	 * @return Title
-	 */
-	private function givenPage( string $name, string $wikitext ): Title {
-		$this->save( $name, $wikitext );
-		$this->ragQueue()->delete();
-
-		return Title::newFromText( $name );
-	}
-
-	private function save( string $name, string $wikitext ): void {
-		$this->assertStatusGood( $this->editPage( $name, $wikitext ) );
-		DeferredUpdates::doUpdates();
-	}
-
-	private function countNotifications(): int {
-		DeferredUpdates::doUpdates();
-		$queue = $this->ragQueue();
-		$queue->flushCaches();
-
-		return $queue->getSize();
 	}
 
 	private function isStoredAsExcluded( Title $title ): bool {
@@ -148,11 +115,7 @@ class ExcludeSwitchNotificationTest extends MediaWikiIntegrationTestCase {
 	public function testMove( string $wikitext, int $expected ) {
 		$old = $this->givenPage( 'RagSwitchMoveFrom', $wikitext );
 
-		$this->assertStatusGood(
-			$this->getServiceContainer()->getMovePageFactory()
-				->newMovePage( $old, Title::newFromText( 'RagSwitchMoveTo' ) )
-				->move( $this->getTestSysop()->getUser(), 'test', false )
-		);
+		$this->movePage( $old, 'RagSwitchMoveTo' );
 
 		$this->assertSame( $expected, $this->countNotifications() );
 	}
@@ -176,19 +139,6 @@ class ExcludeSwitchNotificationTest extends MediaWikiIntegrationTestCase {
 		$this->assertSame( 1, $this->countNotifications() );
 	}
 
-	private function importRevision( Title $title, string $wikitext ): void {
-		$revision = new WikiRevision();
-		$revision->setTitle( $title );
-		$revision->setContent(
-			'main',
-			$this->getServiceContainer()->getContentHandlerFactory()
-				->getContentHandler( CONTENT_MODEL_WIKITEXT )->unserializeContent( $wikitext )
-		);
-		$revision->setUsername( 'imported>Importer' );
-		$revision->setTimestamp( wfTimestamp( TS_MW, time() + 60 ) );
-		$this->assertTrue( $revision->importOldRevision() );
-	}
-
 	public static function provideDeletablePages(): array {
 		return [
 			'ordinary page' => [ self::PLAIN ],
@@ -199,24 +149,13 @@ class ExcludeSwitchNotificationTest extends MediaWikiIntegrationTestCase {
 	/**
 	 * A deletion notifies whatever the page held (see onPageDeletionDataUpdates).
 	 * It also drops the page's stored properties, so an undeletion is judged
-	 * like a new page: it notifies, and the REST route answers for the switch.
+	 * afresh: it notifies, and the REST route answers for the switch.
 	 *
 	 * @dataProvider provideDeletablePages
 	 */
 	public function testDeleteAndUndelete( string $wikitext ) {
 		$page = $this->givenPage( 'RagSwitchDelete', $wikitext );
-		$wikiPage = $this->getServiceContainer()->getWikiPageFactory()->newFromTitle( $page );
 
-		$this->deletePage( $wikiPage );
-		$this->assertSame( 1, $this->countNotifications(), 'Deletion' );
-
-		$this->runJobs( [ 'minJobs' => 0 ], [ 'type' => 'deleteLinks' ] );
-		$this->ragQueue()->delete();
-		$this->assertStatusGood(
-			$this->getServiceContainer()->getUndeletePageFactory()
-				->newUndeletePage( $wikiPage, new UltimateAuthority( $this->getTestSysop()->getUser() ) )
-				->undeleteUnsafe( 'test' )
-		);
-		$this->assertSame( 1, $this->countNotifications(), 'Undeletion' );
+		$this->assertSame( [ 1, 1 ], $this->deleteAndUndelete( $page ) );
 	}
 }
