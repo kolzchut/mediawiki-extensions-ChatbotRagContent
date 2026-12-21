@@ -10,6 +10,7 @@ namespace MediaWiki\Extension\ChatbotRagContent;
 use JobQueueGroup;
 use Language;
 use MediaWiki\Config\Config;
+use MediaWiki\Deferred\MWCallableUpdate;
 use MediaWiki\Hook\GetDoubleUnderscoreIDsHook;
 use MediaWiki\Hook\PageMoveCompleteHook;
 use MediaWiki\Hook\ParserAfterParseHook;
@@ -37,7 +38,35 @@ class Hooks implements
 
 	/** @inheritDoc */
 	public function onRevisionDataUpdates( $title, $renderedRevision, &$updates ) {
-		$this->pushNewJob( $title );
+		if ( !$this->config->get( 'ChatbotRagContentPingURL' ) ||
+			!ChatbotRagContent::isEligibleTitle( $title, $this->config, $this->contentLanguage )
+		) {
+			return;
+		}
+
+		// LinksUpdate, which writes this revision's page properties, is itself in
+		// $updates and has not run yet: the stored switch is the one from before
+		// this revision, and the parser output has the new one. The service has to
+		// hear about a change either way, so stay silent only if both exclude the
+		// page. Core has already parsed the revision for LinksUpdate, so this does
+		// not parse it again.
+		$output = $renderedRevision->getRevisionParserOutput( [ 'generate-html' => false ] );
+		if ( $output->getPageProperty( ChatbotRagContent::EXCLUDE_PROPERTY ) !== null &&
+			ChatbotRagContent::isStoredAsExcluded( $title, $this->pageProps )
+		) {
+			return;
+		}
+
+		// Queue it behind LinksUpdate. The service responds by fetching the page
+		// from our REST route, which goes by the stored switch; asked too early, it
+		// would refuse a page that was just let back in, or serve one that was just
+		// excluded.
+		$updates[] = new MWCallableUpdate(
+			function () use ( $title ) {
+				$this->jobQueueGroup->push( new RagUpdateJob( $title ) );
+			},
+			__METHOD__
+		);
 	}
 
 	/** @inheritDoc */
@@ -93,7 +122,7 @@ class Hooks implements
 	 * @param string[] &$doubleUnderscoreIDs
 	 */
 	public function onGetDoubleUnderscoreIDs( &$doubleUnderscoreIDs ) {
-		$doubleUnderscoreIDs[] = 'exclude_from_rag';
+		$doubleUnderscoreIDs[] = ChatbotRagContent::EXCLUDE_PROPERTY;
 	}
 
 	/** @inheritDoc */
@@ -101,7 +130,7 @@ class Hooks implements
 		// ParserOutput::getPageProperty() returns null when the property is not set.
 		// The behaviour switch stores an empty string, so test against null rather
 		// than for truthiness.
-		if ( $parser->getOutput()->getPageProperty( 'exclude_from_rag' ) !== null ) {
+		if ( $parser->getOutput()->getPageProperty( ChatbotRagContent::EXCLUDE_PROPERTY ) !== null ) {
 			$parser->addTrackingCategory( 'chatbotragcontent-tracking-category-exclude-from-rag' );
 		}
 	}
