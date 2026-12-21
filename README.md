@@ -142,6 +142,7 @@ they have no `page` row.
 5. Pages turned into a redirect, or changed from wikitext to another content
    model, and the reverse, also when deleted revisions are restored over a page
 6. Pages whose language is changed to or from the wiki's own
+7. Pages whose whole history is merged into another page
 
 An edit to a page that is outside the index before and after it is not notified.
 For a page that has left the index, the REST route answers 404.
@@ -161,13 +162,21 @@ __EXCLUDE_FROM_RAG__
 
 ## Changelog
 
+### 0.0.12
+- Merging a page's whole history into another page, which leaves a redirect in
+  its place, now notifies the RAG service. It is missed if the merge happens
+  in the same second as the article's own last save, null edit or
+  `refreshLinks` job.
+
 ### 0.0.11
 - Changing a page's language to or from the wiki's own now notifies the RAG
   service.
 - So does restoring a deleted redirect or non-wikitext revision over an article.
 - When a page becomes a redirect and is then quickly taken out of the index in
   another way, it is notified even if MediaWiki handles the second edit first.
-  If both edits are saved within the same second, it may still be missed.
+  It may still be missed if the redirect is saved in the same second as the
+  article's own last save, null edit or `refreshLinks` job, and the next edit is
+  then handled first.
 
 ### 0.0.10
 - An edit that changes the article type from a blocklisted one, turns a page into
