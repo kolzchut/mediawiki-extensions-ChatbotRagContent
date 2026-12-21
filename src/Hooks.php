@@ -14,10 +14,10 @@ use MediaWiki\Hook\GetDoubleUnderscoreIDsHook;
 use MediaWiki\Hook\PageMoveCompleteHook;
 use MediaWiki\Hook\ParserAfterParseHook;
 use MediaWiki\Page\Hook\PageDeletionDataUpdatesHook;
+use MediaWiki\Page\PageProps;
 use MediaWiki\Storage\Hook\RevisionDataUpdatesHook;
 use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
-use MediaWiki\Page\PageProps;
 
 class Hooks implements
 	RevisionDataUpdatesHook,
