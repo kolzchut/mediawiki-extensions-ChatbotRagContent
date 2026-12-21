@@ -8,9 +8,54 @@ use MediaWiki\Page\PageProps;
 use MediaWiki\Title\Title;
 
 class ChatbotRagContent {
+	/** Page property that __EXCLUDE_FROM_RAG__ sets; the switch's magic word ID */
+	public const EXCLUDE_PROPERTY = 'exclude_from_rag';
+
+	/**
+	 * Whether the page, as it is stored now, belongs in the RAG index.
+	 *
+	 * @param Title $title
+	 * @param PageProps $pageProps
+	 * @param Config $config
+	 * @param Language $contentLanguage
+	 * @param bool $ignoreNamespaceCheck
+	 * @return bool
+	 */
 	public static function isRelevantTitle(
 		Title $title,
 		PageProps $pageProps,
+		Config $config,
+		Language $contentLanguage,
+		bool $ignoreNamespaceCheck = false
+	): bool {
+		return self::isEligibleTitle( $title, $config, $contentLanguage, $ignoreNamespaceCheck ) &&
+			!self::isStoredAsExcluded( $title, $pageProps );
+	}
+
+	/**
+	 * Whether the page_props table says the page carries __EXCLUDE_FROM_RAG__.
+	 * While an edit's data updates are being collected this is still the state
+	 * from before the edit.
+	 *
+	 * @param Title $title
+	 * @param PageProps $pageProps
+	 * @return bool
+	 */
+	public static function isStoredAsExcluded( Title $title, PageProps $pageProps ): bool {
+		return $pageProps->getProperties( $title, self::EXCLUDE_PROPERTY ) !== [];
+	}
+
+	/**
+	 * Every condition for the RAG index except the __EXCLUDE_FROM_RAG__ switch.
+	 *
+	 * @param Title $title
+	 * @param Config $config
+	 * @param Language $contentLanguage
+	 * @param bool $ignoreNamespaceCheck
+	 * @return bool
+	 */
+	public static function isEligibleTitle(
+		Title $title,
 		Config $config,
 		Language $contentLanguage,
 		bool $ignoreNamespaceCheck = false
@@ -20,13 +65,6 @@ class ChatbotRagContent {
 			!self::isInWikiLanguage( $title, $contentLanguage ) ||
 			!$title->isWikitextPage()
 		) {
-			return false;
-		}
-
-		// Exclude if the EXCLUDE_FROM_RAG magic word is set (via page property)
-		$propArray = $pageProps->getProperties( $title, 'exclude_from_rag' );
-		$property = empty( $propArray ) ? null : array_values( $propArray )[0];
-		if ( $property !== null ) {
 			return false;
 		}
 

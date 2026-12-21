@@ -5,7 +5,9 @@ namespace MediaWiki\Extension\ChatbotRagContent\Tests\Integration;
 use JobQueueGroup;
 use MediaWiki\Extension\ChatbotRagContent\Hooks;
 use MediaWiki\Extension\ChatbotRagContent\RagUpdateJob;
+use MediaWiki\Revision\RenderedRevision;
 use MediaWiki\Revision\RevisionRecord;
+use MediaWiki\Title\Title;
 use MediaWiki\Title\TitleFactory;
 use MediaWikiIntegrationTestCase;
 
@@ -44,6 +46,14 @@ class HooksTest extends MediaWikiIntegrationTestCase {
 
 	private function getTitleFactory(): TitleFactory {
 		return $this->getServiceContainer()->getTitleFactory();
+	}
+
+	private function renderCurrentRevision( Title $title ): RenderedRevision {
+		$services = $this->getServiceContainer();
+
+		return $services->getRevisionRenderer()->getRenderedRevision(
+			$services->getRevisionLookup()->getRevisionByTitle( $title )
+		);
 	}
 
 	public function testOnPageDeletionDataUpdatesPassesRevisionDataToJob() {
@@ -183,7 +193,10 @@ class HooksTest extends MediaWikiIntegrationTestCase {
 		// Call the hook
 		$hooks = $this->newHooks();
 		$updates = [];
-		$hooks->onRevisionDataUpdates( $title, null, $updates );
+		$hooks->onRevisionDataUpdates( $title, $this->renderCurrentRevision( $title ), $updates );
+		foreach ( $updates as $update ) {
+			$update->doUpdate();
+		}
 
 		// Verify the job was queued
 		$job = $jobQueue->get( 'ragUpdate' )->pop();
@@ -250,7 +263,10 @@ class HooksTest extends MediaWikiIntegrationTestCase {
 		// Call the hook
 		$hooks = $this->newHooks();
 		$updates = [];
-		$hooks->onRevisionDataUpdates( $title, null, $updates );
+		$hooks->onRevisionDataUpdates( $title, $this->renderCurrentRevision( $title ), $updates );
+		foreach ( $updates as $update ) {
+			$update->doUpdate();
+		}
 
 		// Verify no job was pushed (ping URL is not configured)
 		$job = $jobQueue->get( 'ragUpdate' )->pop();

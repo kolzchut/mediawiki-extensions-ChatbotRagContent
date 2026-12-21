@@ -136,6 +136,8 @@ they have no `page` row.
 1. Pages updated
 2. New pages created directly in an allowed namespace
 3. Pages moved in/out of allowed namespaces
+4. `__EXCLUDE_FROM_RAG__` added to or removed from a page, in the page itself or
+   through a template. Other edits to an excluded page are not notified.
 
 ## Magic Words
 
@@ -151,6 +153,12 @@ __EXCLUDE_FROM_RAG__
 ```
 
 ## Changelog
+
+### 0.0.9
+- Removing `__EXCLUDE_FROM_RAG__` from a page now notifies the RAG service.
+  Before, the page stayed out of the index until its next edit.
+- An edit's notification is queued only after the page's properties are stored,
+  so the service cannot fetch the page and be answered by the old switch.
 
 ### 0.0.8
 - `maintenance/GetRelevantPageIds.php` lists the RAG-relevant page IDs, all of
