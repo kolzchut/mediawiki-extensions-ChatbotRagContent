@@ -4,8 +4,8 @@ namespace MediaWiki\Extension\ChatbotRagContent;
 
 use Language;
 use MediaWiki\Config\Config;
-use MediaWiki\Title\Title;
 use MediaWiki\Page\PageProps;
+use MediaWiki\Title\Title;
 
 class ChatbotRagContent {
 	public static function isRelevantTitle(
