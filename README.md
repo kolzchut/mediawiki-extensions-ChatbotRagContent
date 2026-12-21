@@ -136,8 +136,14 @@ they have no `page` row.
 1. Pages updated
 2. New pages created directly in an allowed namespace
 3. Pages moved in/out of allowed namespaces
-4. `__EXCLUDE_FROM_RAG__` added to or removed from a page, in the page itself or
-   through a template. Other edits to an excluded page are not notified.
+4. Pages that an edit takes into or out of the index, in the page itself or
+   through a template: `__EXCLUDE_FROM_RAG__` added or removed, or the article
+   type changed to or from a blocklisted one
+5. Pages turned into a redirect, or changed from wikitext to another content
+   model, and the reverse
+
+An edit to a page that is outside the index before and after it is not notified.
+For a page that has left the index, the REST route answers 404.
 
 ## Magic Words
 
@@ -153,6 +159,13 @@ __EXCLUDE_FROM_RAG__
 ```
 
 ## Changelog
+
+### 0.0.10
+- An edit that changes the article type from a blocklisted one, turns a page into
+  a redirect, or changes its content model away from wikitext now notifies the
+  RAG service. Before, the first was noticed at the next edit and the others not
+  at all.
+- Creating a page that is outside the index from the start is no longer notified.
 
 ### 0.0.9
 - Removing `__EXCLUDE_FROM_RAG__` from a page now notifies the RAG service.

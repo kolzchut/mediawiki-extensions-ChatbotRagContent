@@ -36,7 +36,8 @@ class HooksTest extends MediaWikiIntegrationTestCase {
 			$services->getJobQueueGroup(),
 			$services->getTitleFactory(),
 			$services->getPageProps(),
-			$services->getContentLanguage()
+			$services->getContentLanguage(),
+			$services->getRevisionLookup()
 		);
 	}
 
