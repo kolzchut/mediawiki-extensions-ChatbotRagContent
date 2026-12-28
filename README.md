@@ -162,6 +162,11 @@ __EXCLUDE_FROM_RAG__
 
 ## Changelog
 
+### 0.0.13
+- A history merge no longer fails when the text of one of the page's revisions
+  is missing from storage. The RAG service is not told about such a merge, and a
+  warning on the `ChatbotRagContent` channel names the page.
+
 ### 0.0.12
 - Merging a page's whole history into another page, which leaves a redirect in
   its place, now notifies the RAG service. It is missed if the merge happens
