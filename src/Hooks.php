@@ -19,10 +19,12 @@ use MediaWiki\Hook\GetDoubleUnderscoreIDsHook;
 use MediaWiki\Hook\ManualLogEntryBeforePublishHook;
 use MediaWiki\Hook\PageMoveCompleteHook;
 use MediaWiki\Hook\ParserAfterParseHook;
+use MediaWiki\Logger\LoggerFactory;
 use MediaWiki\Page\Hook\PageDeletionDataUpdatesHook;
 use MediaWiki\Page\Hook\RevisionUndeletedHook;
 use MediaWiki\Page\PageProps;
 use MediaWiki\Revision\RenderedRevision;
+use MediaWiki\Revision\RevisionAccessException;
 use MediaWiki\Revision\RevisionLookup;
 use MediaWiki\Revision\RevisionRecord;
 use MediaWiki\Storage\Hook\RevisionDataUpdatesHook;
@@ -251,7 +253,39 @@ class Hooks implements
 			return;
 		}
 
-		$pageId = $targetTitle->getArticleID();
+		try {
+			if ( !$this->isTakenOutByMerge( $targetTitle ) ) {
+				return;
+			}
+		} catch ( RevisionAccessException $e ) {
+			// This runs inside the merge's transaction, so letting it out would undo
+			// the merge. What the page was cannot be told, so say nothing to the service.
+			LoggerFactory::getInstance( 'ChatbotRagContent' )->warning(
+				'No RAG notification for the history merge of {page}: a revision could not be loaded',
+				[ 'page' => $targetTitle->getPrefixedText(), 'exception' => $e ]
+			);
+			return;
+		}
+
+		// After the merge is committed, and not at all if it is rolled back.
+		DeferredUpdates::addCallableUpdate(
+			function () use ( $targetTitle ) {
+				$this->jobQueueGroup->push( new RagUpdateJob( $targetTitle ) );
+			},
+			DeferredUpdates::POSTSEND,
+			$this->connectionProvider->getPrimaryDatabase()
+		);
+	}
+
+	/**
+	 * Whether a history merge has just replaced an article in the index by a redirect.
+	 *
+	 * @param Title $title The page whose history was merged away
+	 * @return bool
+	 * @throws RevisionAccessException If the text of a revision cannot be loaded
+	 */
+	private function isTakenOutByMerge( Title $title ): bool {
+		$pageId = $title->getArticleID();
 		$latestId = (int)$this->getPageField( $pageId, 'page_latest' );
 		$revision = $latestId ?
 			$this->revisionLookup->getRevisionById( $latestId, IDBAccessObject::READ_LATEST ) :
@@ -264,25 +298,15 @@ class Hooks implements
 			$this->revisionLookup->getPreviousRevision( $revision, IDBAccessObject::READ_LATEST ) !== null ||
 			$revision->getTimestamp() <= $this->getLinksUpdated( $pageId )
 		) {
-			return;
+			return false;
 		}
 
 		// The parent of the new redirect is the page's last revision before the merge.
 		// It is in the other page's history now.
 		$parentId = $revision->getParentId();
 		$previous = $parentId ? $this->revisionLookup->getRevisionById( $parentId ) : null;
-		if ( !$this->isAllowedAsArticle( $targetTitle ) || !$this->isFromArticle( $previous, $pageId ) ) {
-			return;
-		}
 
-		// After the merge is committed, and not at all if it is rolled back.
-		DeferredUpdates::addCallableUpdate(
-			function () use ( $targetTitle ) {
-				$this->jobQueueGroup->push( new RagUpdateJob( $targetTitle ) );
-			},
-			DeferredUpdates::POSTSEND,
-			$this->connectionProvider->getPrimaryDatabase()
-		);
+		return $this->isAllowedAsArticle( $title ) && $this->isFromArticle( $previous, $pageId );
 	}
 
 	/**

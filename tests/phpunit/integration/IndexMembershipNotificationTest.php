@@ -19,7 +19,10 @@ use MediaWiki\Specials\SpecialPageLanguage;
 use MediaWiki\Tests\Rest\Handler\HandlerTestTrait;
 use MediaWiki\Title\Title;
 use MediaWikiIntegrationTestCase;
+use Psr\Log\LogLevel;
 use RefreshLinksJob;
+use TestLogger;
+use Wikimedia\Rdbms\IDBAccessObject;
 use Wikimedia\TestingAccessWrapper;
 use Wikimedia\Timestamp\ConvertibleTimestamp;
 use WikitextContent;
@@ -619,6 +622,55 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		$this->mergeHistory( 'RagMergedUnder', 'RagMergeDestination', $first );
 
 		$this->assertSame( 0, $this->countNotifications() );
+	}
+
+	/**
+	 * The text of a revision can be missing from storage. The merge has to go through.
+	 *
+	 * @dataProvider provideUnloadableHistories
+	 */
+	public function testMergeOfAnUnloadableRevisionCompletes( array $kept ) {
+		[ $first ] = $this->saveHistory( 'RagMergedUnloadable', [ self::PLAIN ] );
+		$firstId = Title::newFromText( 'RagMergedUnloadable' )->getLatestRevID( IDBAccessObject::READ_LATEST );
+		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
+		$this->saveHistory( 'RagMergedUnloadable', $kept );
+		$source = Title::newFromText( 'RagMergedUnloadable' );
+		$this->getDb()->newUpdateQueryBuilder()
+			->update( 'content' )
+			->set( [ 'content_address' => 'tt:999999999' ] )
+			->where( [ 'content_id' => $this->getDb()->newSelectQueryBuilder()
+				->select( 'slot_content_id' )
+				->from( 'slots' )
+				->where( [ 'slot_revision_id' => $source->getLatestRevID( IDBAccessObject::READ_LATEST ) ] )
+				->caller( __METHOD__ )->fetchField() ] )
+			->caller( __METHOD__ )->execute();
+		$this->ragQueue()->delete();
+		$this->tick();
+		$logger = new TestLogger( true, null, true );
+		$this->setLogger( 'ChatbotRagContent', $logger );
+
+		$this->mergeHistory( 'RagMergedUnloadable', 'RagMergeDestination', $kept ? $first : '' );
+
+		$this->assertSame( 0, $this->countNotifications() );
+		$this->assertSame(
+			Title::newFromText( 'RagMergeDestination' )->getArticleID(),
+			(int)$this->getDb()->newSelectQueryBuilder()
+				->select( 'rev_page' )
+				->from( 'revision' )
+				->where( [ 'rev_id' => $firstId ] )
+				->caller( __METHOD__ )->fetchField()
+		);
+		$this->assertCount( 1, $logger->getBuffer() );
+		[ $level, , $context ] = $logger->getBuffer()[0];
+		$this->assertSame( LogLevel::WARNING, $level );
+		$this->assertSame( 'RagMergedUnloadable', $context['page'] );
+	}
+
+	public static function provideUnloadableHistories(): array {
+		return [
+			'whole history, last revision unloadable' => [ [] ],
+			'older revisions, kept revision unloadable' => [ [ 'More. ' . self::PLAIN ] ],
+		];
 	}
 
 	/**
