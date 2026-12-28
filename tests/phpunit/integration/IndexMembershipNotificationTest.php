@@ -736,7 +736,10 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		}
 
 		$this->assertSame( $expected, $this->countNotifications() );
-		$this->assertSame( [ 'Category:RagFollowUp' ], array_keys( $title->getParentCategories() ) );
+		$this->assertSame(
+			[ Title::makeTitle( NS_CATEGORY, 'RagFollowUp' )->getPrefixedDBkey() ],
+			array_keys( $title->getParentCategories() )
+		);
 		$this->assertCount( $warnings, $logger->getBuffer() );
 		foreach ( $logger->getBuffer() as [ $level, , $context ] ) {
 			$this->assertSame( LogLevel::WARNING, $level );
