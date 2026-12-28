@@ -162,6 +162,12 @@ __EXCLUDE_FROM_RAG__
 
 ## Changelog
 
+### 0.0.14
+- An edit, import or undeletion no longer loses the page's other updates (links,
+  categories) when the text of an older revision is missing from storage. The RAG
+  service is notified if the page might have been in the index, and a warning on
+  the `ChatbotRagContent` channel names the page.
+
 ### 0.0.13
 - A history merge no longer fails when the text of one of the page's revisions
   is missing from storage. The RAG service is not told about such a merge, and a
