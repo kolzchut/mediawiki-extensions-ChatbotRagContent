@@ -625,6 +625,21 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 	}
 
 	/**
+	 * Make the text of a revision impossible to load.
+	 */
+	private function loseText( int $revisionId ): void {
+		$this->getDb()->newUpdateQueryBuilder()
+			->update( 'content' )
+			->set( [ 'content_address' => 'tt:999999999' ] )
+			->where( [ 'content_id' => $this->getDb()->newSelectQueryBuilder()
+				->select( 'slot_content_id' )
+				->from( 'slots' )
+				->where( [ 'slot_revision_id' => $revisionId ] )
+				->caller( __METHOD__ )->fetchField() ] )
+			->caller( __METHOD__ )->execute();
+	}
+
+	/**
 	 * The text of a revision can be missing from storage. The merge has to go through.
 	 *
 	 * @dataProvider provideUnloadableHistories
@@ -634,16 +649,9 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		$firstId = Title::newFromText( 'RagMergedUnloadable' )->getLatestRevID( IDBAccessObject::READ_LATEST );
 		$this->saveHistory( 'RagMergeDestination', [ self::PLAIN ] );
 		$this->saveHistory( 'RagMergedUnloadable', $kept );
-		$source = Title::newFromText( 'RagMergedUnloadable' );
-		$this->getDb()->newUpdateQueryBuilder()
-			->update( 'content' )
-			->set( [ 'content_address' => 'tt:999999999' ] )
-			->where( [ 'content_id' => $this->getDb()->newSelectQueryBuilder()
-				->select( 'slot_content_id' )
-				->from( 'slots' )
-				->where( [ 'slot_revision_id' => $source->getLatestRevID( IDBAccessObject::READ_LATEST ) ] )
-				->caller( __METHOD__ )->fetchField() ] )
-			->caller( __METHOD__ )->execute();
+		$this->loseText(
+			Title::newFromText( 'RagMergedUnloadable' )->getLatestRevID( IDBAccessObject::READ_LATEST )
+		);
 		$this->ragQueue()->delete();
 		$this->tick();
 		$logger = new TestLogger( true, null, true );
@@ -670,6 +678,84 @@ class IndexMembershipNotificationTest extends MediaWikiIntegrationTestCase {
 		return [
 			'whole history, last revision unloadable' => [ [] ],
 			'older revisions, kept revision unloadable' => [ [ 'More. ' . self::PLAIN ] ],
+		];
+	}
+
+	/**
+	 * What the page was cannot be told then. The service is notified all the same if
+	 * nothing else kept the page out of the index, and the page's other updates run.
+	 *
+	 * @dataProvider provideUnloadableOlderRevisions
+	 */
+	public function testUnloadableOlderRevisionKeepsTheOtherUpdates(
+		string $event, string $before, string $after, int $expected, int $warnings
+	) {
+		$name = 'RagMemberUnloadable';
+		$after .= ' [[Category:RagFollowUp]]';
+		$holdUpdates = false;
+		$this->setTemporaryHook(
+			'RevisionDataUpdates',
+			static function ( $title, $renderedRevision, &$updates ) use ( &$holdUpdates ) {
+				if ( $holdUpdates ) {
+					$updates = [];
+				}
+			},
+			false
+		);
+		$timestamps = $this->saveHistory( $name, [ $before ] );
+		$olderId = Title::newFromText( $name )->getLatestRevID( IDBAccessObject::READ_LATEST );
+		if ( $event !== 'import' ) {
+			// Core reads the current revision itself in an edit or an undeletion. An older
+			// one is reached past a redirect whose updates have not run yet.
+			$holdUpdates = true;
+			array_push( $timestamps, ...$this->saveHistory( $name, [ self::REDIRECT ] ) );
+		}
+		if ( $event === 'undelete' ) {
+			$this->saveHistory( $name, [ $after ] );
+			$this->tick();
+			$this->deletePage( $this->getServiceContainer()->getWikiPageFactory()
+				->newFromTitle( Title::newFromText( $name ) ) );
+			DeferredUpdates::doUpdates();
+			$this->tick();
+			$this->undelete( Title::newFromText( $name ), $timestamps );
+		}
+		$holdUpdates = false;
+		$this->loseText( $olderId );
+		$this->ragQueue()->delete();
+		$logger = new TestLogger( true, null, true );
+		$this->setLogger( 'ChatbotRagContent', $logger );
+		$this->tick();
+
+		$title = Title::newFromText( $name );
+		if ( $event === 'undelete' ) {
+			$this->undelete( $title );
+		} elseif ( $event === 'import' ) {
+			$this->importRevision( $title, $after );
+		} else {
+			$this->save( $name, $after );
+		}
+
+		$this->assertSame( $expected, $this->countNotifications() );
+		$this->assertSame(
+			[ Title::makeTitle( NS_CATEGORY, 'RagFollowUp' )->getPrefixedDBkey() ],
+			array_keys( $title->getParentCategories() )
+		);
+		$this->assertCount( $warnings, $logger->getBuffer() );
+		foreach ( $logger->getBuffer() as [ $level, , $context ] ) {
+			$this->assertSame( LogLevel::WARNING, $level );
+			$this->assertSame( $name, $context['page'] );
+		}
+	}
+
+	public static function provideUnloadableOlderRevisions(): array {
+		return [
+			// The event, the lost text, the new text, the notifications and the warnings
+			'import of a redirect' => [ 'import', self::PLAIN, self::REDIRECT, 1, 1 ],
+			'undeletion straight after a redirect' => [ 'undelete', self::PLAIN, self::REDIRECT, 1, 1 ],
+			'edit straight after a redirect' => [ 'edit', self::PLAIN, self::LAW, 1, 1 ],
+			// The lost text does not matter, so it is not read
+			'import of an article' => [ 'import', self::PLAIN, 'More. ' . self::PLAIN, 1, 0 ],
+			'import over an excluded type' => [ 'import', self::LAW, self::REDIRECT, 0, 0 ],
 		];
 	}
 

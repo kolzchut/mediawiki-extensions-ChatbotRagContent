@@ -120,6 +120,8 @@ class Hooks implements
 	 * an article, or a revision whose updates have run. page_links_updated tells
 	 * them apart to the second.
 	 *
+	 * If one of those revisions cannot be loaded, the page is taken to have belonged.
+	 *
 	 * @param Title $title
 	 * @param RevisionRecord $revision
 	 * @param DeferrableUpdate[] $updates
@@ -139,13 +141,26 @@ class Hooks implements
 			return ChatbotRagContent::isArticleRevision( $revision );
 		}
 
-		$previous = $revision;
-		if ( $beforeUndeletion !== null || $this->isNewRevision( $updates ) ) {
-			$previousId = $beforeUndeletion ?? $revision->getParentId();
-			$previous = $previousId ? $this->revisionLookup->getRevisionById( $previousId ) : null;
-		}
+		try {
+			$previous = $revision;
+			if ( $beforeUndeletion !== null || $this->isNewRevision( $updates ) ) {
+				$previousId = $beforeUndeletion ?? $revision->getParentId();
+				$previous = $previousId ? $this->revisionLookup->getRevisionById( $previousId ) : null;
+			}
 
-		return $this->isFromArticle( $previous, $revision->getPageId() );
+			return $this->isFromArticle( $previous, $revision->getPageId() );
+		} catch ( RevisionAccessException $e ) {
+			// Letting it out would drop all of the page's data updates, its links and
+			// categories included. Nothing else kept the page out of the index, so have
+			// the service told: if the page was not there, all it gets is a 404, but a
+			// change it is not told about leaves it with the old text.
+			LoggerFactory::getInstance( 'ChatbotRagContent' )->warning(
+				'Notifying the RAG service about {page} without knowing whether it was in the index: ' .
+					'an older revision could not be loaded',
+				[ 'page' => $title->getPrefixedText(), 'exception' => $e ]
+			);
+			return true;
+		}
 	}
 
 	/**
